@@ -241,6 +241,14 @@ class MuseModelRefusalError(MuseGenerationError):
     """Muse completed the turn with text instead of the requested media."""
 
 
+class MuseServiceBusyError(MuseGenerationError):
+    """Muse's own media backend reported a temporary outage (overload / HTTP 503).
+
+    Unlike a refusal this says nothing about the prompt or the account, so the
+    generation is retried after a short pause while the time budget allows.
+    """
+
+
 class RefImageSafetyError(MuseGenerationError):
     """A reference image source is forbidden by the configured input policy."""
 
@@ -445,16 +453,10 @@ class MuseEngine:
                     return
             except Exception:
                 pass
-            # Existing Chromium process is unresponsive on CDP; terminate it cleanly before respawning.
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self.proc.kill()
-                except Exception:
-                    pass
-            self.proc = None
+            # Existing Chromium process is unresponsive on CDP; reap it cleanly before respawning.
+            self._reap_proc(terminate_timeout=5, kill_timeout=5)
+        elif self.proc is not None or getattr(self, "_log", None) is not None:
+            self._reap_proc()
 
         env = dict(os.environ)
         env.setdefault("HOME", self.cfg.home_dir)
@@ -490,6 +492,7 @@ class MuseEngine:
             shutil.rmtree(fallback_profile, ignore_errors=True)
             reason = f"{reason}; fallback: {reason2}"
 
+        self._reap_proc()
         raise MuseGenerationError(f"Chromium 启动失败: {reason}")
 
     def _recover_browser(self, failed_browser):
@@ -509,6 +512,30 @@ class MuseEngine:
                 self.browser = None
             self._start_locked()
 
+    def _reap_proc(self, terminate_timeout: float = 10, kill_timeout: float = 5):
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=terminate_timeout)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    proc.wait(timeout=kill_timeout)
+                except Exception:  # noqa: BLE001
+                    pass
+        log_f = getattr(self, "_log", None)
+        self._log = None
+        if log_f is not None:
+            try:
+                log_f.close()
+            except Exception:  # noqa: BLE001
+                pass
+
     def stop(self):
         with self._start_lock:
             self._close_page()
@@ -525,13 +552,7 @@ class MuseEngine:
                 except Exception:
                     pass
                 self.browser = None
-            if self.proc and self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001
-                    self.proc.kill()
-            self.proc = None
+            self._reap_proc()
             with self._contexts_lock:
                 relays = list(self._proxy_relays)
                 self._proxy_relays.clear()
@@ -1522,8 +1543,9 @@ class MuseEngine:
                         raise MuseGenerationError(f"Muse 媒体服务暂时不可用: {transient_503}")
                     if txt_stable >= 15 and elapsed > 8.0:
                         clean = self._clean_model_text(cur_txt)
-                        if self._transient_media_overload_text(clean):
-                            raise MuseGenerationError(f"Muse 媒体服务暂时不可用: {clean}")
+                        if self._media_service_busy(cur_txt) or self._transient_media_overload_text(clean):
+                            raise MuseServiceBusyError(
+                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
                         raise MuseModelRefusalError(
                             f"模型未生成媒体，仅返回文本: {clean}")
                 else:
@@ -1574,6 +1596,29 @@ class MuseEngine:
             r"\b(?:generated|created|rendered|completed|ready)\b|"
             r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
             r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
+
+    # Muse's agent reports its own media-backend outages in prose, e.g.
+    # "视频服务那边暂时过载了（503）" / "视频生成服务暂时不可用" / "video service is overloaded".
+    _SERVICE_BUSY_RE = re.compile(
+        r"(?:\b50[234]\b|过载|超载|繁忙|拥挤|"
+        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
+        r"暂时不可用|暂不可用|"
+        r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
+        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
+        re.I)
+    # Content/policy/region problems are not transient even if the reply also says "try again".
+    _SERVICE_BUSY_EXCLUDE_RE = re.compile(
+        r"国家|地区|country|region|违规|政策|policy|安全|safety|不允许|not allowed|"
+        r"额度|积分|credits?\b|quota|上限|limit reached",
+        re.I)
+
+    @classmethod
+    def _media_service_busy(cls, text: str) -> bool:
+        """True only when the reply blames a temporary outage of Muse's media service."""
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
+            return False
+        return bool(cls._SERVICE_BUSY_RE.search(clean))
 
     @classmethod
     def _transient_media_overload_text(cls, text: str) -> str:
