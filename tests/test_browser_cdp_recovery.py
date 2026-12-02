@@ -169,6 +169,18 @@ class TestBrowserCdpRecovery(unittest.TestCase):
                 with self.assertRaises(engine_module.MuseGenerationError):
                     eng._open_page()
 
+    def test_media_refusal_text_detects_region_block_in_zh_vi_en(self):
+        cases = [
+            "视频生成目前在这个账号所在的国家/地区不可用，所以这段 10 秒的 16:9 视频没法生成。",
+            "Video này mình không tạo được — tính năng tạo video không khả dụng cho tài khoản này ở quốc gia/khu vực của bạn.",
+            "Video generation is not available in your country or region.",
+        ]
+        for text in cases:
+            self.assertTrue(
+                engine_module.MuseEngine._media_refusal_text(text, "video"),
+                f"Expected region refusal match for: {text}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

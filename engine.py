@@ -1641,10 +1641,12 @@ class MuseEngine:
         if not text:
             return ""
         patterns = [
-            r"^(?:没生成成|视频没生成成功|视频未生成成功|视频生成失败)[^\n]{0,240}"
+            r"^(?:没生成成|视频没生成成功|视频未生成成功|视频生成失败|视频生成)[^\n]{0,240}"
             r"(?:国家|地区|country|region)[^\n]{0,160}(?:不支持|不可用|无法|not available|unavailable|not supported)",
-            r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}video[^\n]{0,160}"
-            r"(?:country|region|not available|unavailable|not supported)",
+            r"(?:国家|地区|country|region)[^\n]{0,120}(?:不支持|不可用|not available|unavailable|not supported)",
+            r"(?:could not|couldn't|cannot|can't|unable to|not available|unavailable|not supported)[^\n]{0,160}"
+            r"(?:country|region)",
+            r"(?:không khả dụng|không hỗ trợ)[^\n]{0,160}(?:quốc gia|khu vực)",
         ] if expect == "video" else [
             r"^(?:图片没生成成功|图片未生成成功|图片生成失败|无法生成图片)",
             r"^(?:could not|couldn't|cannot|can't|unable to)[^\n]{0,120}image",
