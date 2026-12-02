@@ -33,7 +33,7 @@ import time
 import uuid
 import unicodedata
 
-from cdp import CDP, http_json
+from cdp import CDP, CDPError, http_json
 from proxy import HTTPProxyRelay, request_proxy_context
 
 log = logging.getLogger("muse2api")
@@ -427,56 +427,87 @@ class MuseEngine:
 
     def start(self):
         with self._start_lock:
-            if self.proc and self.proc.poll() is None and self.browser:
-                if not hasattr(self.browser, "is_connected") or self.browser.is_connected():
+            self._start_locked()
+
+    def _start_locked(self):
+        if self.proc and self.proc.poll() is None and self.browser:
+            if not hasattr(self.browser, "is_connected") or self.browser.is_connected():
+                return
+            try:
+                self.browser.close()
+            except Exception:
+                pass
+            self.browser = None
+            try:
+                v = http_json(self._debug_url(), timeout=2)
+                if v and "webSocketDebuggerUrl" in v:
+                    self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
                     return
+            except Exception:
+                pass
+            # Existing Chromium process is unresponsive on CDP; terminate it cleanly before respawning.
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+
+        env = dict(os.environ)
+        env.setdefault("HOME", self.cfg.home_dir)
+        env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
+
+        # 尝试复用已有健康 CDP
+        if not self.proc:
+            try:
+                v = http_json(self._debug_url(), timeout=1)
+                if v and "webSocketDebuggerUrl" in v:
+                    self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
+                    return
+            except Exception:
+                pass
+
+        cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
+        ok, reason = self._spawn_and_connect(self.cfg.profile_dir, env, cwd_dir)
+        if ok:
+            return
+
+        # On Windows, an orphaned Chrome process from a previous run can lock profile_dir
+        # and make the new Chrome hand off and exit immediately with code 0.
+        # Retry once with an isolated per-process profile directory so recovery is automatic.
+        if self.proc is None:
+            fallback_profile = os.path.join(
+                self.cfg.profile_root, f"generate-{os.getpid()}-{self.cfg.cdp_port}"
+            )
+            log.warning("Chromium 首次启动退出 (%s)，尝试独立 profile 目录: %s", reason, fallback_profile)
+            ok2, reason2 = self._spawn_and_connect(fallback_profile, env, cwd_dir)
+            if ok2:
+                self._fallback_profile_dir = fallback_profile
+                return
+            shutil.rmtree(fallback_profile, ignore_errors=True)
+            reason = f"{reason}; fallback: {reason2}"
+
+        raise MuseGenerationError(f"Chromium 启动失败: {reason}")
+
+    def _recover_browser(self, failed_browser):
+        with self._start_lock:
+            if (
+                failed_browser is not None
+                and self.browser is not failed_browser
+                and self.browser is not None
+                and (not hasattr(self.browser, "is_connected") or self.browser.is_connected())
+            ):
+                return
+            if self.browser is not None:
                 try:
                     self.browser.close()
                 except Exception:
                     pass
                 self.browser = None
-                try:
-                    v = http_json(self._debug_url(), timeout=2)
-                    if v and "webSocketDebuggerUrl" in v:
-                        self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
-                        return
-                except Exception:
-                    pass
-            env = dict(os.environ)
-            env.setdefault("HOME", self.cfg.home_dir)
-            env["PATH"] = (self.cfg.extra_path + os.pathsep + env.get("PATH", "")) if self.cfg.extra_path else env.get("PATH", "")
-
-            # 尝试复用已有健康 CDP
-            if not self.proc:
-                try:
-                    v = http_json(self._debug_url(), timeout=1)
-                    if v and "webSocketDebuggerUrl" in v:
-                        self.browser = CDP(v["webSocketDebuggerUrl"], timeout=180)
-                        return
-                except Exception:
-                    pass
-
-            cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
-            ok, reason = self._spawn_and_connect(self.cfg.profile_dir, env, cwd_dir)
-            if ok:
-                return
-
-            # On Windows, an orphaned Chrome process from a previous run can lock profile_dir
-            # and make the new Chrome hand off and exit immediately with code 0.
-            # Retry once with an isolated per-process profile directory so recovery is automatic.
-            if self.proc is None:
-                fallback_profile = os.path.join(
-                    self.cfg.profile_root, f"generate-{os.getpid()}-{self.cfg.cdp_port}"
-                )
-                log.warning("Chromium 首次启动退出 (%s)，尝试独立 profile 目录: %s", reason, fallback_profile)
-                ok2, reason2 = self._spawn_and_connect(fallback_profile, env, cwd_dir)
-                if ok2:
-                    self._fallback_profile_dir = fallback_profile
-                    return
-                shutil.rmtree(fallback_profile, ignore_errors=True)
-                reason = f"{reason}; fallback: {reason2}"
-
-            raise MuseGenerationError(f"Chromium 启动失败: {reason}")
+            self._start_locked()
 
     def stop(self):
         with self._start_lock:
@@ -563,9 +594,9 @@ class MuseEngine:
                 self._download_dirs.discard(directory)
             local.download_dir = None
 
-    def _open_page(self, proxy: dict | None = None):
-        """Create an isolated account context; never fall back to shared cookies."""
-        if not self.browser:
+    def _open_page_once(self, proxy: dict | None = None):
+        browser = self.browser
+        if not browser:
             error = MuseProxyError if proxy else MuseGenerationError
             raise error("浏览器未连接，无法创建独立账号会话；未回退共享标签页")
         page = None
@@ -575,19 +606,19 @@ class MuseEngine:
                 self._ensure_local().proxy_relay = relay
                 with self._contexts_lock:
                     self._proxy_relays.add(relay)
-                res = self.browser.send("Target.createBrowserContext", {
+                res = browser.send("Target.createBrowserContext", {
                     "proxyServer": relay.url,
                     "proxyBypassList": "<-loopback>",
                 })
             else:
-                res = self.browser.send("Target.createBrowserContext")
+                res = browser.send("Target.createBrowserContext")
             ctx_id = res.get("result", {}).get("browserContextId")
             if not ctx_id:
                 raise MuseGenerationError("Chromium 未返回独立上下文 ID")
             self.current_context_id = ctx_id
             with self._contexts_lock:
                 self._active_contexts.add(ctx_id)
-            t_res = self.browser.send("Target.createTarget", {
+            t_res = browser.send("Target.createTarget", {
                 "url": "about:blank", "browserContextId": ctx_id,
             })
             target_id = t_res.get("result", {}).get("targetId")
@@ -610,6 +641,38 @@ class MuseEngine:
                 except Exception:
                     pass
             self._close_page()
+            raise
+
+    def _open_page(self, proxy: dict | None = None):
+        """Create an isolated account context; never fall back to shared cookies."""
+        if not self.browser:
+            error = MuseProxyError if proxy else MuseGenerationError
+            raise error("浏览器未连接，无法创建独立账号会话；未回退共享标签页")
+
+        failed_browser = self.browser
+        try:
+            return self._open_page_once(proxy=proxy)
+        except Exception as first_exc:
+            disconnected = (
+                isinstance(first_exc, (CDPError, OSError, TimeoutError))
+                or (hasattr(failed_browser, "is_connected") and not failed_browser.is_connected())
+            )
+            log.warning(
+                "创建独立浏览器会话失败 (%s: %s)%s",
+                type(first_exc).__name__,
+                first_exc,
+                "，尝试自动重连 Chromium" if disconnected else "",
+            )
+            if disconnected:
+                try:
+                    self._recover_browser(failed_browser)
+                    return self._open_page_once(proxy=proxy)
+                except Exception as retry_exc:
+                    log.error(
+                        "重连 Chromium 后仍无法创建独立浏览器会话 (%s: %s)",
+                        type(retry_exc).__name__,
+                        retry_exc,
+                    )
             error = MuseProxyError if proxy else MuseGenerationError
             raise error("无法创建该账号的独立浏览器会话；未回退共享标签页或直连") from None
 
