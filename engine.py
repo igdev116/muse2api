@@ -1181,6 +1181,12 @@ class MuseEngine:
     _ATT_JS = (
         "(function(){"
         "var list = []; var seen = new Set();"
+        "function videoSrcOf(v){"
+        "  if(!v) return '';"
+        "  var s = v.currentSrc || v.src || v.getAttribute('src') || '';"
+        "  if(!s){ var se = v.querySelector('source[src]'); if(se) s = se.src || se.getAttribute('src') || ''; }"
+        "  return s || '';"
+        "}"
         "function addEl(el, tid){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
@@ -1188,8 +1194,10 @@ class MuseEngine:
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
+        "  var vSrc = videoSrcOf(v);"
+        "  var iSrc = img ? (img.currentSrc || img.src || '') : '';"
         "  var primary = isVid ? (v || img) : (img || v);"
-        "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
+        "  var src = isVid ? (vSrc || iSrc) : (iSrc || vSrc);"
         "  if(src && !seen.has(src)){"
         "    seen.add(src);"
         "    list.push({"
@@ -1197,8 +1205,8 @@ class MuseEngine:
         "      hasVideo: !!v,"
         "      hasImg: !!img,"
         "      src: src,"
-        "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
-        "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
+        "      vSrc: vSrc,"
+        "      iSrc: iSrc,"
         "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
         "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
         "    });"
@@ -1206,7 +1214,7 @@ class MuseEngine:
         "}"
         "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]').forEach(function(a){ addEl(a, a.getAttribute('data-testid')); });"
         "document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"] img, div[class*=\"hatch-agent-bubble-bg\"] video').forEach(function(m){"
-        "  var s = m.currentSrc || m.src || '';"
+        "  var s = m.tagName === 'VIDEO' ? videoSrcOf(m) : (m.currentSrc || m.src || '');"
         "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');"
         "});"
         "return JSON.stringify(list);"
@@ -1414,6 +1422,10 @@ class MuseEngine:
             atts = self.attachments()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
             matching_atts = []
+            def _has_video_ext(url: str) -> bool:
+                clean_path = (url or "").split("?", 1)[0].split("#", 1)[0].lower()
+                return clean_path.endswith((".mp4", ".webm", ".mov"))
+
             for a in atts:
                 tid = (a.get("tid") or "").lower()
                 has_video = bool(a.get("hasVideo"))
@@ -1427,10 +1439,10 @@ class MuseEngine:
                     is_match = (
                         has_video
                         or bool(v_src)
-                        or src.endswith((".mp4", ".webm", ".mov"))
+                        or _has_video_ext(src)
                     )
                 else:
-                    is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
+                    is_match = ("image" in tid) or (not has_video and not _has_video_ext(src))
                 if is_match:
                     matching_atts.append(a)
 
@@ -1443,7 +1455,7 @@ class MuseEngine:
                 # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
                 if expect == "video":
                     check_src = v_src if v_src else (
-                        src if src.endswith((".mp4", ".webm", ".mov")) else ""
+                        src if _has_video_ext(src) else ""
                     )
                 else:
                     check_src = src
