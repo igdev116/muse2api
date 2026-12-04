@@ -1578,7 +1578,7 @@ def create_image_task(req: ImageRequest,
 
 
 @app.get("/v1/images/tasks/{task_id}")
-def get_image_task(task_id: str, _=Depends(auth)):
+async def get_image_task(task_id: str, _=Depends(auth)):
     task = store.get_task(task_id)
     if not task or task.get("kind") != "image":
         raise HTTPException(404, "image task 不存在")
@@ -1586,7 +1586,10 @@ def get_image_task(task_id: str, _=Depends(auth)):
     if out.get("status") == "completed":
         req = ImageRequest(prompt=out["prompt"], size=out.get("size"),
                            response_format=out.get("response_format") or "url")
-        out.update(_image_response(req, out["result"]))
+        if req.response_format == "b64_json":
+            out.update(await asyncio.to_thread(_image_response, req, out["result"]))
+        else:
+            out.update(_image_response(req, out["result"]))
     return out
 
 
@@ -1718,10 +1721,13 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
 
     prompt = build_video_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.video_timeout
-    task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 
-    store.update_task(task["id"], progress=10)
+    def _init_video_task():
+        created = store.create_task("video", req.prompt)
+        store.update_task(created["id"], api_prompt=prompt, queue_elapsed=0.0, progress=10)
+        return created
+
+    task = await asyncio.to_thread(_init_video_task)
 
     def worker():
         timing = TaskTiming(store, task["id"])
@@ -1753,7 +1759,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
 
 @app.get("/v1/videos/{task_id}")
 @app.get("/v1/videos/generations/{task_id}")
-def get_video(task_id: str, _=Depends(auth)):
+async def get_video(task_id: str, _=Depends(auth)):
     t = store.get_task(task_id)
     if not t:
         raise HTTPException(404, "task 不存在")
